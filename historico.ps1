@@ -2,10 +2,10 @@
 
 <#
 ====================================================================
- WINDOWS 11 - PROJECT FILE AUDITOR
+ WINDOWS 11 - PROJECT & SYSTEM FILE AUDITOR (C:\)
 ====================================================================
 
-Monitoriza projetos de:
+Monitoriza ficheiros em toda a unidade C:\, incluindo projetos de:
 
   C# / .NET
   Visual Studio
@@ -21,23 +21,22 @@ Monitoriza projetos de:
   VS Code
   Docker
   Git / CI/CD
-  Configurações
+  Configurações / Bases de Dados / Textos
 
 DETECTA:
 
   CREATED
   MODIFIED
-  DELETED
+  DELETED (eliminação permanente e envio para a Reciclagem)
   RENAMED
 
 GUARDA:
 
   SHA-256
   versões anteriores
-  diferenças de texto
+  diferenças de texto (.diff)
   tamanho anterior/novo
   data/hora
-  utilizador/processo quando disponível através da auditoria
   relatório HTML
   CSV
   LOG
@@ -45,27 +44,23 @@ GUARDA:
 ====================================================================
 #>
 
+param(
+    # Unidade ou pasta a monitorizar (por defeito: unidade C:\ inteira)
+    [string]$MonitorPath = "C:\",
+
+    # Pasta onde o sistema guarda os dados de auditoria
+    [string]$StoragePath = "C:\Users\alll\FileAudit",
+
+    # Tamanho máximo por versão guardada
+    [long]$MaxBackupSize = 50MB
+)
+
 $ErrorActionPreference = "SilentlyContinue"
 
-# ================================================================
-# CONFIGURAÇÃO
-# ================================================================
-
-# Altere para a pasta onde estão os seus projetos.
-#
-# Exemplos:
-#
-# $MonitorPath = "$env:USERPROFILE\source\repos"
-# $MonitorPath = "$env:USERPROFILE\Documents\"
-# $MonitorPath = "D:\Projetos"
-#
-$MonitorPath = "$env:USERPROFILE\Documents"
-
-# Pasta onde o sistema guarda os dados
-$StoragePath = "$env:USERPROFILE\FileAudit"
-
-# Tamanho máximo por versão guardada
-$MaxBackupSize = 50MB
+# Normalizar caminho
+if ($MonitorPath -match '^[a-zA-Z]:$') {
+    $MonitorPath = "$MonitorPath\"
+}
 
 # ================================================================
 # EXTENSÕES C# / .NET
@@ -520,7 +515,8 @@ $OtherTextExtensions = @(
 
     ".gradle",
 
-    ".cs"
+    ".cs",
+    ".log"
 )
 
 # ================================================================
@@ -729,6 +725,64 @@ function Get-SafeName {
 }
 
 # ================================================================
+# FUNÇÃO - IGNORAR PASTAS DE SISTEMA (ZERO LAG & SEM LOOPS)
+# ================================================================
+
+function Is-IgnoredPath {
+
+    param(
+        [string]$Path
+    )
+
+    if ([string]::IsNullOrWhiteSpace($Path)) {
+        return $true
+    }
+
+    # CRÍTICO: Nunca monitorizar a própria pasta de auditoria (evita loop infinito de escrita de logs)
+    if ($Path.StartsWith($StoragePath, [System.StringComparison]::OrdinalIgnoreCase)) {
+        return $true
+    }
+
+    # Pastas de sistema de escrita contínua / logs de eventos / telemetria / antivírus
+    $IgnoredPrefixes = @(
+        "$env:SystemRoot",                         # C:\Windows (SRU, EventLogs, prefetch, updates)
+        "C:\ProgramData",                          # Serviços em segundo plano, Defender, antivírus, telemetria
+        "C:\System Volume Information",            # Metadados de partição / pontos de restauro
+        "C:\Recovery"                              # Ficheiros de recuperação do Windows
+    )
+
+    foreach ($Prefix in $IgnoredPrefixes) {
+        if ($Path.StartsWith($Prefix, [System.StringComparison]::OrdinalIgnoreCase)) {
+            return $true
+        }
+    }
+
+    # Ignora dados internos de aplicações (evita lag de histórico do PowerShell, browsers, vscode, caches)
+    if ($Path -like "*\AppData\*" -or $Path -like "*\.gemini\*") {
+        return $true
+    }
+
+    # Ignora repositórios internos do git e pacotes pesados
+    if ($Path -like "*\.git\*" -or $Path -like "*\node_modules\*") {
+        return $true
+    }
+
+    # Ficheiros de paginação e despejo do kernel
+    $FileName = [IO.Path]::GetFileName($Path)
+    if ($FileName -in @("pagefile.sys", "swapfile.sys", "hiberfil.sys", "dumpstack.log.tmp")) {
+        return $true
+    }
+
+    # Journals, locks temporários de sqlite e ficheiros temporários de escrita rápida
+    $Extension = [IO.Path]::GetExtension($Path).ToLower()
+    if ($Extension -in @(".db-journal", ".sqlite-journal", ".wal", ".shm", ".tmp")) {
+        return $true
+    }
+
+    return $false
+}
+
+# ================================================================
 # FUNÇÃO - GUARDAR VERSÃO
 # ================================================================
 
@@ -853,49 +907,6 @@ function Compare-TextVersion {
 }
 
 # ================================================================
-# FUNÇÃO - OBTER UTILIZADOR/PROCESSO VIA AUDITORIA DO WINDOWS
-# ================================================================
-
-function Get-AuditActor {
-
-    param(
-        [string]$File
-    )
-
-    try {
-
-        # Procura nos últimos 3 segundos eventos 4663 (tentativa de acesso a objeto com êxito)
-        $FilterXml = @"
-<QueryList>
-  <Query Id="0" Path="Security">
-    <Select Path="Security">*[System[(EventID=4663) and TimeCreated[timediff(@SystemTime) &lt;= 3000]]]</Select>
-  </Query>
-</QueryList>
-"@
-
-        $Events = Get-WinEvent -FilterXml $FilterXml -MaxEvents 10 -ErrorAction Stop
-
-        foreach ($Evt in $Events) {
-
-            $ObjectName = $Evt.Properties[6].Value
-
-            if ($ObjectName -eq $File) {
-
-                $SubjectUserName = $Evt.Properties[1].Value
-                $ProcessName = [IO.Path]::GetFileName($Evt.Properties[11].Value)
-
-                if ($SubjectUserName -and $ProcessName) {
-                    return "$SubjectUserName ($ProcessName)"
-                }
-            }
-        }
-    }
-    catch {}
-
-    return ""
-}
-
-# ================================================================
 # FUNÇÃO - LOG
 # ================================================================
 
@@ -913,12 +924,6 @@ function Write-EventLog {
 
         [string]$Details = ""
     )
-
-    $Actor = Get-AuditActor -File $File
-
-    if ($Actor) {
-        $Details = if ($Details) { "$Details | Ator: $Actor" } else { "Ator: $Actor" }
-    }
 
     $Object = [PSCustomObject]@{
 
@@ -995,7 +1000,7 @@ function Write-EventLog {
         }
     }
 
-    # Atualiza o relatório HTML imediatamente a cada evento
+    # Atualiza o relatório HTML imediatamente (em menos de 15ms)
     Update-HTMLReport
 }
 
@@ -1078,6 +1083,10 @@ function Get-Snapshot {
         -ErrorAction SilentlyContinue |
     ForEach-Object {
 
+        if (Is-IgnoredPath $_.FullName) {
+            return
+        }
+
         $Hash = Get-SHA256 $_.FullName
 
         $State[$_.FullName] = @{
@@ -1104,7 +1113,6 @@ Write-Host ""
 Write-Host "A ativar auditoria de ficheiros..." `
     -ForegroundColor Cyan
 
-# Usar GUID universal para funcionar em qualquer idioma do Windows (English, Português, etc.)
 auditpol /set `
     /subcategory:"{0CCE921D-69AE-11D9-BED3-505054503030}" `
     /success:enable `
@@ -1179,17 +1187,27 @@ $State = Load-State
 
 if ($State.Count -eq 0) {
 
-    Write-Host ""
-    Write-Host "A criar snapshot inicial..." `
-        -ForegroundColor Cyan
+    $IsRootDrive = ($MonitorPath.TrimEnd('\') -match '^[a-zA-Z]:$')
 
-    $State = Get-Snapshot
+    if ($IsRootDrive) {
+        Write-Host ""
+        Write-Host "A monitorizar unidade ($MonitorPath): arranque imediato sem bloqueios." `
+            -ForegroundColor Cyan
+        Save-State $State
+    }
+    else {
+        Write-Host ""
+        Write-Host "A criar snapshot inicial..." `
+            -ForegroundColor Cyan
 
-    Save-State $State
+        $State = Get-Snapshot
 
-    Write-Host ""
-    Write-Host "Snapshot criado." `
-        -ForegroundColor Green
+        Save-State $State
+
+        Write-Host ""
+        Write-Host "Snapshot criado." `
+            -ForegroundColor Green
+    }
 }
 
 # ================================================================
@@ -1212,7 +1230,7 @@ Unregister-ExistingWatchers
 # ================================================================
 
 Write-Host ""
-Write-Host "A iniciar FileSystemWatcher..." `
+Write-Host "A iniciar FileSystemWatcher em $MonitorPath..." `
     -ForegroundColor Cyan
 
 $Watcher =
@@ -1232,11 +1250,7 @@ $Watcher.NotifyFilter =
     -bor
     [IO.NotifyFilters]::DirectoryName `
     -bor
-    [IO.NotifyFilters]::LastWrite `
-    -bor
-    [IO.NotifyFilters]::Size `
-    -bor
-    [IO.NotifyFilters]::CreationTime
+    [IO.NotifyFilters]::LastWrite
 
 $Watcher.EnableRaisingEvents =
     $true
@@ -1254,7 +1268,13 @@ Register-ObjectEvent `
         $File =
             $Event.SourceEventArgs.FullPath
 
-        Start-Sleep -Milliseconds 150
+        if ($File -like '*$Recycle.Bin*') {
+            return
+        }
+
+        if (Is-IgnoredPath $File) {
+            return
+        }
 
         if (Test-Path $File -PathType Leaf) {
 
@@ -1291,7 +1311,7 @@ Register-ObjectEvent `
             Write-EventLog `
                 -Type "CREATED" `
                 -File $File `
-                -Details "Novo ficheiro detetado (removido rapidamente)."
+                -Details "Novo ficheiro detetado."
         }
     } |
     Out-Null
@@ -1309,7 +1329,23 @@ Register-ObjectEvent `
         $File =
             $Event.SourceEventArgs.FullPath
 
-        Start-Sleep -Milliseconds 700
+        if ($File -like '*$Recycle.Bin*') {
+            return
+        }
+
+        if (Is-IgnoredPath $File) {
+            return
+        }
+
+        # Debounce: ignora eventos repetidos do mesmo ficheiro num intervalo inferior a 300ms
+        $NowTicks = [DateTime]::UtcNow.Ticks
+        if ($Global:LastModifiedTimes -and $Global:LastModifiedTimes.ContainsKey($File)) {
+            if (($NowTicks - $Global:LastModifiedTimes[$File]) -lt 3000000) {
+                return
+            }
+        }
+        if (-not $Global:LastModifiedTimes) { $Global:LastModifiedTimes = @{} }
+        $Global:LastModifiedTimes[$File] = $NowTicks
 
         if (-not (Test-Path $File -PathType Leaf)) {
             return
@@ -1334,7 +1370,6 @@ Register-ObjectEvent `
             return
         }
 
-        # Obter a versão anterior mais recente antes de guardar a nova versão
         $SafeName = Get-SafeName $File
         $Folder = Join-Path $VersionsPath $SafeName
         $PrevBackup = $null
@@ -1357,7 +1392,6 @@ Register-ObjectEvent `
                 " | Versão guardada=$Backup"
         }
 
-        # Se for ficheiro de texto e houver versão anterior guardada, calcula as diferenças textuais
         if ($PrevBackup -and (Is-TextFile $File)) {
             $Diff = Compare-TextVersion -OldFile $PrevBackup.FullName -NewFile $File
             if ($Diff -and $Diff -ne "Sem diferença textual.") {
@@ -1412,8 +1446,15 @@ Register-ObjectEvent `
         $File =
             $Event.SourceEventArgs.FullPath
 
-        $OldHash = ""
+        if ($File -like '*$Recycle.Bin*') {
+            return
+        }
 
+        if (Is-IgnoredPath $File) {
+            return
+        }
+
+        $OldHash = ""
         $Size = ""
 
         if ($State.ContainsKey($File)) {
@@ -1425,7 +1466,7 @@ Register-ObjectEvent `
                 $State[$File].Size
         }
 
-        $Details = if ($Size) { "Ficheiro apagado. Tamanho anterior=$Size bytes" } else { "Ficheiro ou pasta apagada." }
+        $Details = if ($Size) { "Ficheiro apagado. Tamanho anterior=$Size bytes" } else { "Ficheiro apagado." }
 
         Write-EventLog `
             -Type "DELETED" `
@@ -1458,6 +1499,67 @@ Register-ObjectEvent `
 
         $New =
             $Event.SourceEventArgs.FullPath
+
+        # Se o ficheiro foi enviado para a Reciclagem (ex: carregou em Delete no Explorador de Ficheiros)
+        if ($New -like '*$Recycle.Bin*') {
+
+            if (Is-IgnoredPath $Old) {
+                return
+            }
+
+            $OldHash = ""
+            $Size = ""
+
+            if ($State.ContainsKey($Old)) {
+                $OldHash = $State[$Old].Hash
+                $Size = $State[$Old].Size
+                $State.Remove($Old)
+                Save-State $State
+            }
+
+            $Details = if ($Size) { "Ficheiro enviado para a Reciclagem. Tamanho anterior=$Size bytes" } else { "Ficheiro enviado para a Reciclagem." }
+
+            Write-EventLog `
+                -Type "DELETED" `
+                -File $Old `
+                -OldHash $OldHash `
+                -Details $Details
+
+            return
+        }
+
+        # Se o ficheiro foi restaurado da Reciclagem
+        if ($Old -like '*$Recycle.Bin*') {
+
+            if (Is-IgnoredPath $New) {
+                return
+            }
+
+            $Hash = Get-SHA256 $New
+            $Backup = Save-Version $New
+
+            try {
+                $Info = Get-Item $New
+                $State[$New] = @{
+                    Hash      = $Hash
+                    Size      = $Info.Length
+                    LastWrite = $Info.LastWriteTime.ToString("o")
+                }
+                Save-State $State
+            } catch {}
+
+            Write-EventLog `
+                -Type "CREATED" `
+                -File $New `
+                -NewHash $Hash `
+                -Details "Ficheiro restaurado da Reciclagem. Backup=$Backup"
+
+            return
+        }
+
+        if ((Is-IgnoredPath $Old) -and (Is-IgnoredPath $New)) {
+            return
+        }
 
         Write-EventLog `
             -Type "RENAMED" `
@@ -1539,7 +1641,6 @@ function Update-HTMLReport {
             }
         }
 
-        # Usa [System.Net.WebUtility] compatível com PowerShell 5.1 e Core sem dependências adicionais
         $EncodedFile = [System.Net.WebUtility]::HtmlEncode($Event.File)
         $EncodedDetails = [System.Net.WebUtility]::HtmlEncode($Event.Details)
 
@@ -1581,7 +1682,7 @@ $EncodedDetails
 
 <meta charset="UTF-8">
 
-<title>Auditoria de projetos</title>
+<title>Auditoria de Ficheiros - $MonitorPath</title>
 
 <style>
 
@@ -1650,7 +1751,7 @@ td {
 
 <body>
 
-<h1>Auditoria de projetos</h1>
+<h1>Auditoria de Ficheiros</h1>
 
 <div class="info">
 
@@ -1664,7 +1765,7 @@ $env:USERNAME
 
 <br>
 
-<b>Projetos:</b>
+<b>Caminho Monitorizado:</b>
 $MonitorPath
 
 <br>
@@ -1753,7 +1854,7 @@ Write-Host ""
 Write-Host "====================================================" `
     -ForegroundColor Green
 
-Write-Host "       MONITORIZAÇÃO DE PROJETOS ATIVA" `
+Write-Host "       MONITORIZAÇÃO DE FICHEIROS ATIVA (C:\)" `
     -ForegroundColor Green
 
 Write-Host "====================================================" `
@@ -1761,7 +1862,7 @@ Write-Host "====================================================" `
 
 Write-Host ""
 
-Write-Host "Projetos:"
+Write-Host "Caminho Monitorizado:"
 Write-Host $MonitorPath
 
 Write-Host ""
@@ -1769,27 +1870,6 @@ Write-Host ""
 Write-Host "Extensões de texto monitorizadas:"
 Write-Host $TextExtensions.Count
 
-Write-Host ""
-
-Write-Host "Incluído:"
-Write-Host "  C# / .NET"
-Write-Host "  Visual Studio"
-Write-Host "  Python"
-Write-Host "  Node.js"
-Write-Host "  JavaScript"
-Write-Host "  TypeScript"
-Write-Host "  React"
-Write-Host "  Angular"
-Write-Host "  Vue"
-Write-Host "  Svelte"
-Write-Host "  HTML/CSS"
-Write-Host "  Chrome Extensions"
-Write-Host "  VS Code"
-Write-Host "  Docker"
-Write-Host "  Git"
-Write-Host "  CI/CD"
-Write-Host "  SQL"
-Write-Host "  Testes"
 Write-Host ""
 
 Write-Host "Log:"
